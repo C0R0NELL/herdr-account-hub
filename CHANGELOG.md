@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.3 - 2026-11-28
+
+### Fixed
+
+- Keep the temporary-chat Force confirmation available in small panes instead
+  of silently cancelling the account switch before showing the dialog.
+- Use the available outer rows when needed. If the warning and chat list still
+  cannot fit, ask to enlarge the pane and wait for resizing or Escape without
+  accepting Enter or Force before the list is visible.
+
+### Maintenance
+
+- Add isolated picker and native terminal regressions for small layouts,
+  cancellation, ignored hidden confirmations, and recovery after resizing.
+- Document the layout defect and preserve the agreed automatic account-change
+  design and test plan as future work; automatic account rotation is not enabled
+  by this release.
+
 ## 0.5.2 - 2026-11-10
 
 ### Fixed

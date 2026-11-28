@@ -3797,11 +3797,8 @@ def _temporary_chats_notice(stdscr, error):
         while True:
             _sync_picker_size(stdscr)
             height, width = stdscr.getmaxyx()
-            if height < 10 or width < 24:
-                _picker_footer(stdscr, error.summary)
-                return False
-            width = min(width - 2, max(60, *(len(entry) + 4 for entry in error.entries)))
-            inner = width - 4
+            window_width = min(width - 2, max(60, *(len(entry) + 4 for entry in error.entries)))
+            inner = max(1, window_width - 4)
             warning = [line for sentence in ("Force closes these chats and switches account.",
                                              "Unsaved content will be lost.")
                        for line in textwrap.wrap(sentence, inner)]
@@ -3812,9 +3809,23 @@ def _temporary_chats_notice(stdscr, error):
             rows = min(height - 2, start + len(lines) + 3)
             available = rows - start - 2
             if available < 1:
-                return False
+                # Use the outer rows before asking for more room. A small
+                # pane must not silently turn a pending decision into cancel.
+                rows = min(height, start + len(lines) + 3)
+                available = rows - start - 2
+            if width < 24 or available < 1:
+                stdscr.erase()
+                notice = "Enlarge pane to review temporary chats; Esc cancels."
+                if width > 1:
+                    for index, line in enumerate(textwrap.wrap(notice, width - 1)[:height]):
+                        stdscr.addnstr(index, 0, line, width - 1, curses.A_BOLD)
+                stdscr.refresh()
+                # Neither Enter nor Force can consent to an invisible list.
+                if stdscr.getch() == 27:
+                    return False
+                continue
             scroll = min(scroll, max(0, len(lines) - available))
-            win = _center_win(stdscr, rows, width)
+            win = _center_win(stdscr, rows, window_width)
             win.erase()
             win.box()
             title = " Temporary Codex chats"

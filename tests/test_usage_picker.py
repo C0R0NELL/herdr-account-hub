@@ -197,6 +197,31 @@ class UsagePicker(unittest.TestCase):
             else:
                 self.assertIn("1 temporary Codex chat; account unchanged", frames[-1]["lines"][17])
 
+    def test_temporary_chat_notice_uses_small_pane_without_silently_cancelling(self):
+        error = self.S.TemporaryChatsError([
+            {"id": "00000001-0000-4000-8000-000000000001", "name": "Draft", "cwd": "/work/api"}])
+        for height, width in ((9, 80), (10, 40)):
+            with self.subTest(size=(height, width)), \
+                    patch.object(self.S, "switch", side_effect=[error, "Switched"]) as switch:
+                frames = self.picker([10, 10, ord("f"), 27], height=height, width=width,
+                                     read_usage=False)
+                self.assertEqual(switch.call_count, 2)
+                self.assertEqual(switch.call_args.kwargs, {"discard_temporary": error.thread_ids})
+                text = " ".join(line for frame in frames for line in frame["lines"].values())
+                self.assertIn("force (f) | esc", text)
+                self.assertIn("Unsaved content will be lost.", text)
+
+    def test_temporary_chat_notice_requests_more_space_and_ignores_force_until_visible(self):
+        error = self.S.TemporaryChatsError([
+            {"id": "00000001-0000-4000-8000-000000000001", "name": "Draft", "cwd": "/work/api"}])
+        with patch.object(self.S, "switch", side_effect=error) as switch:
+            frames = self.picker([10, 10, ord("f"), 10, 27, 27], height=10, width=23,
+                                 read_usage=False)
+        switch.assert_called_once()
+        text = " ".join(line for frame in frames for line in frame["lines"].values())
+        self.assertIn("Enlarge pane to review temporary chats; Esc cancels.", " ".join(text.split()))
+        self.assertNotIn("force (f)", text)
+
     def test_temporary_chat_force_requires_f_and_enter_does_not_discard(self):
         error = self.S.TemporaryChatsError([
             {"id": "00000001-0000-4000-8000-000000000001", "name": None, "cwd": "/work/api"}])

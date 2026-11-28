@@ -171,3 +171,24 @@ no daemon, restart failure, and explicit temporary-chat discard/cancellation.
 The optional native runtime test additionally replaces a current account's
 grant through the guarded switch, verifying the new auth file and unchanged
 saved-chat IDs, titles, directories, and native clients after daemon restart.
+
+# Temporary-chat dialog in small panes (2026-11-28)
+
+Isolated picker tests reproduced a silent refusal at 9 rows by 80 columns and
+10 rows by 40 columns. The dialog returned `False` before drawing its warning,
+list, or Force action: a fixed minimum height and reserved outer margins made
+otherwise usable panes look too small. This establishes a layout defect, not
+an authentication or daemon failure.
+
+The dialog now uses the outer rows when necessary. If the warning, at least
+one scrollable list line, and confirmation actions still cannot fit, it stays
+open with an instruction to enlarge the pane. Escape cancels; neither Enter
+nor `f` confirms a list that is not visible. Resizing redraws the existing
+confirmation, and the switch transaction still rechecks the exact temporary
+thread IDs after consent.
+
+Regressions exercise both small layouts, cancellation in a narrow pane, and
+ignored confirmation keys while the list is hidden. A native ncurses test
+starts at 6 rows, sends `f` and Enter before resizing, then enlarges the PTY
+and confirms only after the temporary-chat dialog appears. All fixtures use
+fictitious credentials and do not restart a real Codex daemon.

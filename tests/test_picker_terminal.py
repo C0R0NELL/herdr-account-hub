@@ -124,6 +124,34 @@ curses.wrapper(run)
         self.assertIn("[20] project: Draft 20", text)
         self.assertIn("Unsaved content will be lost.", text)
 
+    def test_native_temporary_chat_notice_waits_for_resize_before_allowing_force(self):
+        result, wire = self.terminal('''
+error = S.TemporaryChatsError([
+    {'id': '00000001-0000-4000-8000-000000000001',
+     'name': 'Draft', 'cwd': '/work/project'}])
+class Screen:
+    def __init__(self, real):
+        self.real = real
+    def __getattr__(self, key):
+        return getattr(self.real, key)
+    def getch(self):
+        ch = self.real.getch()
+        result.setdefault('waiting_keys', []).append(ch)
+        if ch == ord('r'):
+            resize(12, 80)
+            return curses.KEY_RESIZE
+        return ch
+def run(screen):
+    curses.curs_set(0)
+    resize(6, 80)
+    result['confirmed'] = S._temporary_chats_notice(Screen(screen), error)
+curses.wrapper(run)
+''', keys=[(b'Enlarge pane', b'f\rr'), (b'Temporary Codex chats', b'f')])
+        self.assertTrue(result["confirmed"])
+        self.assertIn(ord("f"), result["waiting_keys"])
+        self.assertIn(ord("r"), result["waiting_keys"])
+        self.assertIn(b'Unsaved content will be lost.', wire)
+
     def test_picker_rebuilds_at_current_size_after_switching(self):
         result, wire = self.terminal('''
 native_wrapper = curses.wrapper
