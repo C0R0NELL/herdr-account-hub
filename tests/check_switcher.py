@@ -990,6 +990,12 @@ check("isolated Claude beta registration regressions", claude_logins.returncode 
 picker = subprocess.run([sys.executable, "-B", "-m", "unittest", "tests.test_usage_picker"], cwd=ROOT)
 check("account picker navigation and usage cache regressions", picker.returncode == 0)
 
+automatic = subprocess.run([sys.executable, "-B", "-m", "unittest", "tests.test_auto_change"], cwd=ROOT)
+check("automatic Codex selection, configuration and guarded application", automatic.returncode == 0)
+
+automatic_host = subprocess.run([sys.executable, "-B", "-m", "unittest", "tests.test_auto_change_host"], cwd=ROOT)
+check("Herdr-owned automatic monitor lifecycle", automatic_host.returncode == 0)
+
 terminal = subprocess.run([sys.executable, "-B", "-m", "unittest", "tests.test_picker_terminal"], cwd=ROOT)
 check("native picker resize and screen recovery regressions", terminal.returncode == 0)
 

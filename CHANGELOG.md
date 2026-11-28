@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.0 - 2026-11-28
+
+### Added
+
+- Add opt-in automatic Codex account changes with a `p` settings dialog. Configure
+  one remaining-quota threshold from 3 to 95 percent and whether temporary chats
+  may be closed automatically. Automation and automatic Force are disabled by default.
+- Choose another saved Codex account above that same threshold in every quota
+  window, prioritizing the nearest reset, then greater remaining capacity and a
+  stable registration ID. Exclude failed, stale, blocked, and undated readings.
+- Keep checking after the picker closes through a Herdr-owned monitor action
+  and a one-shot startup hook. Preserve preferences outside source checkouts,
+  retain custom Codex and SQLite homes, and replace the monitor after checkout
+  or storage-scope changes. Stop it when disabled or its owning server exits.
+- Apply accounts through the existing guarded switch and chat-reload transaction.
+  Recheck the current login, configuration revision, and availability before
+  applying changes. Require manual Force unless automatic discard was enabled.
+- Show automation state and actionable reasons in the picker, select pending
+  Force destinations on opening, and notify only on meaningful changes. Keep
+  the current account when no alternative is eligible and continue checking.
+
+### Fixed
+
+- Respect the shared usage-cache interval after permanent read failures, while
+  preserving scheduled retries, API cooldowns, manual refresh, and new-login
+  recovery. Do not repeat failed requests on every monitor cycle.
+
+### Maintenance
+
+- Add fictitious-account regressions for selection, settings, cancellation,
+  automatic Force, rollback, shared-cache reads, and notification deduplication.
+  Cover mouse confirmation and monitor lifecycle with isolated Herdr servers.
+- Verify that managed upgrades, uninstall, reinstall, and local linking preserve
+  automatic-change preferences alongside existing account records.
+- Update the guide and technical design. Claude account automation remains
+  deferred; this release automates Codex only and does not resume tasks already
+  interrupted by exhausted quota.
+
 ## 0.5.3 - 2026-11-28
 
 ### Fixed

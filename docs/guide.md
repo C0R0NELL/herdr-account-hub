@@ -119,6 +119,49 @@ shared Codex daemon; it does not close Herdr panes or delete saved conversations
 Implementation evidence and limitations are recorded in the
 [reload investigation](solutions/runtime-errors/codex-machine-account-reload.md).
 
+## Automatic Codex account changes
+
+Press `p` in the picker to configure automatic changes. The three controls are
+`Auto change on`, `When remaining`, and `Ignore temp chats`. Automation starts
+off; the initial remaining threshold is 10%, adjustable from 3 to 95, including
+decimals. Confirm with Enter or cancel with Escape. Boolean options use arrows,
+Space, or a click; type a percentage in the numeric field.
+
+When any applicable current-account window reaches the configured remaining
+threshold, Account Hub selects another saved Codex account above that same
+threshold in every applicable window. It prioritizes the nearest window reset,
+then greater remaining capacity and a stable registration ID. Failed, stale,
+blocked, or undated readings do not authorize a choice. Usage reads share the
+picker's cache and its existing TTL (120 seconds by default) and API backoff.
+
+A Herdr-owned action keeps checking after the picker closes. Startup restores
+enabled automation; disabling it, disabling the plugin, or stopping its owning
+Herdr server ends the monitor. Updated checkouts and changed Codex storage scopes
+replace the old monitor. No operating-system service is installed. The header
+shows whether automatic changes are enabled and whether attention is needed.
+Disabling prevents pending changes; a daemon restart already started follows
+its existing completion and recovery rules.
+Manual account choices also follow the threshold on later checks while
+automation is enabled; disable it to keep an account below the threshold.
+
+`Ignore temp chats` defaults to `no`: the monitor waits for manual Force. Open
+the picker to review the selected destination through the usual switch flow.
+With `yes`, temporary chats are closed automatically and unsaved content is
+lost. The modal warns before saving this choice, and completed discard is
+reported with the account change. Saved chats use the existing reload checks.
+
+If no account is eligible, the current account stays selected and checking
+continues. Repeated checks and unchanged failures do not repeat notifications.
+Permanent usage-read failures observe the shared cache TTL too; a new login or
+manual refresh can request a fresh reading without waiting for that failure.
+A later account change does not automatically resume a task already interrupted
+by quota exhaustion. Claude automation is not included; Claude remains beta.
+
+Preferences live in `auto-change.json` under the plugin config directory; progress
+and the singleton lock live in its state directory. They remain outside source
+checkouts. The monitor retains the configured Codex home and SQLite override,
+without copying history or creating separate conversation homes per account.
+
 ## Claude Code (beta)
 
 Claude registration is tested with fictitious credentials; a real-account workflow

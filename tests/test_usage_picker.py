@@ -115,6 +115,7 @@ class UsagePicker(unittest.TestCase):
         curses = types.SimpleNamespace(
             curs_set=lambda *args: None, has_colors=lambda: False,
             wrapper=lambda run: run(Screen()), KEY_DOWN=258, KEY_UP=259,
+            KEY_LEFT=260, KEY_RIGHT=261, KEY_RESIZE=410,
             newwin=lambda h, w, y, x: Screen((h, w), (y, x)),
             KEY_ENTER=343, KEY_BACKSPACE=263, A_BOLD=1, A_DIM=2, A_UNDERLINE=4,
             A_REVERSE=8, A_NORMAL=0, KEY_MOUSE=409, BUTTON1_CLICKED=4,
@@ -133,6 +134,48 @@ class UsagePicker(unittest.TestCase):
                 with patch.object(self.S, "usage_rows", return_value=[]):
                     self.S.cmd_ui([])
         return frames
+
+    def test_auto_change_modal_has_three_controls_and_escape_does_not_save(self):
+        frames = self.picker([ord("p"), 27, 27], height=18, width=100, read_usage=False)
+        text = " ".join(line for frame in frames if frame["modal"] for line in frame["lines"].values())
+        for label in ("Auto change on", "When remaining", "Ignore temp chats", "Codex only"):
+            self.assertIn(label, text)
+        self.assertFalse(Path(self.S.AUTO_CONFIG).exists())
+
+    def test_auto_change_settings_save_and_launch_after_explicit_confirmation(self):
+        with patch.object(self.S, "cmd_auto_start", return_value=0, create=True) as start:
+            frames = self.picker([ord("p"), ord(" "), 258, ord("2"), ord("0"), 10, 27],
+                                 height=18, width=100, read_usage=False)
+        settings = self.S.auto_change_settings()
+        self.assertTrue(settings["enabled"])
+        self.assertEqual(settings["threshold"], 20)
+        self.assertFalse(settings["ignore_temp_chats"])
+        self.assertIn("Auto change: ON", " ".join(frames[-1]["lines"].values()))
+        start.assert_called()
+
+    def test_auto_force_warning_is_visible_before_its_settings_are_saved(self):
+        with patch.object(self.S, "cmd_auto_start", return_value=0, create=True):
+            frames = self.picker([ord("p"), ord(" "), 258, 258, ord(" "), 10, 27],
+                                 height=18, width=100, read_usage=False)
+        self.assertTrue(self.S.auto_change_settings()["ignore_temp_chats"])
+        text = " ".join(line for frame in frames if frame["modal"] for line in frame["lines"].values())
+        self.assertIn("Unsaved content will be lost.", text)
+
+    def test_pending_auto_force_selects_the_target_when_opening_the_picker(self):
+        self.S.save_auto_change_settings(True, 10, False)
+        self.S._write_json_secret(self.S.AUTO_STATE, {"providers": {"codex": {
+            "state": "waiting_for_force", "target": self.profiles[2]["id"]}}})
+        with patch.object(self.S, "cmd_auto_start", return_value=0, create=True):
+            frames = self.picker([27], height=18, width=100, read_usage=False)
+        self.assertTrue(any("Charlie" in text for text in frames[-1]["selected"]))
+
+    def test_automatic_error_reason_is_visible_when_reopening_the_picker(self):
+        self.S.save_auto_change_settings(True, 10, False)
+        self.S._write_json_secret(self.S.AUTO_STATE, {'providers': {'codex': {
+            'state': 'error', 'message': 'refresh_token_invalidated; sign in again'}}})
+        with patch.object(self.S, 'cmd_auto_start', return_value=0):
+            frames = self.picker([27], height=18, width=100, read_usage=False)
+        self.assertIn('refresh_token_invalidated', frames[-1]['lines'][17])
 
     def test_mouse_name_selects_clicked_uuid_and_opens_switch_confirmation(self):
         with patch.object(self.S, "switch", return_value="Switched") as switch:

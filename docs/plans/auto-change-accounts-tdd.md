@@ -1,7 +1,7 @@
 # TDD — Auto change account
 
-Data: 2026-11-28. Status: planejamento; automação ainda não implementada.
-Base consultada: manifesto 0.5.2 e código local. Este documento reúne o desenho
+Data: 2026-11-28. Status: implementação local Codex validada com dados fictícios.
+Base de implementação: versão publicada 0.5.3 e código local. Este documento reúne o desenho
 técnico, os cenários de desenvolvimento orientado por testes e os critérios de
 revisão. As pendências estão identificadas; não devem virar requisitos presumidos.
 
@@ -19,6 +19,10 @@ deve redirecionar um monitor local nem misturar armazenamentos de duas máquinas
 Codex e Claude permanecem separados. O comportamento pretendido contempla ambos;
 a aplicação e recarga do Claude ainda precisam de validação própria. Não declarar
 equivalência com o Codex enquanto isso não estiver demonstrado.
+
+**Escopo confirmado depois do planejamento:** o usuário escolheu entregar Codex
+primeiro e deixar Claude para depois. O modal informa `Codex only`; a automação
+não troca credenciais Claude. Os cenários Claude permanecem para uma entrega futura.
 
 ## 2. Decisões acordadas
 
@@ -137,9 +141,14 @@ O tempo de rede e os recuos da API podem aumentar a demora. Um timestamp de
 reset já passado exige atualizar a informação; não significa saldo restaurado
 sem confirmação do provedor.
 
-O monitor usa a mesma rotina quando o picker estiver fechado. Isso exige
-estender o ciclo de vida da leitura atual: hoje não há um serviço automático
-de troca que continue funcionando sozinho após sair do picker.
+O monitor usa a mesma rotina quando o picker estiver fechado. A implementação
+estende o ciclo de vida da leitura anterior, que dependia de um comando ou
+picker aberto; não introduz outra fonte de dados de uso.
+
+Na implementação, falhas permanentes de leitura também registram o instante da
+tentativa e o hash do payload no cache compartilhado. Isso evita repetir a chamada
+em cada ciclo do monitor; respeita retries já agendados, refresh manual e um login
+novo, sem marcar a leitura antiga como atualizada.
 
 ### Ciclo de vida e concorrência
 
@@ -275,42 +284,57 @@ Se instalação, configuração ou persistência forem alteradas, executar tamb�
 `python3 -B tests/check_managed_upgrade.py` no ambiente isolado com Herdr instalado.
 Não criar testes que acessem contas reais para demonstrar sucesso.
 
-## 8. Pendências técnicas que não foram decididas na conversa
+## 8. Decisões técnicas da primeira implementação
 
-| Pendência | O que verificar/decidir antes da respectiva implementação |
+As escolhas abaixo foram registradas durante a implementação. Complementam os
+requisitos, sem criar controles adicionais no modal.
+
+| Assunto | Decisão e validação |
 | --- | --- |
-| Alcance dos três controles | Uma configuração para ambos os provedores ou configurações por provedor. Não criar um quarto campo silenciosamente. |
-| Valor inicial e precisão do limiar | A faixa foi acordada; o valor inicial e a aceitação de casas decimais não foram escolhidos. |
-| Empate de resets | Definir desempate testável. A regra aleatória conversada anteriormente era para créditos de reset, não para seleção de contas. |
-| Reset ausente/inválido | Definir se uma candidata fica ao final da ordenação ou é excluída; nunca inventar uma data. |
-| Ciclo de vida Herdr | Validar hooks/supervisão oficiais, início após reinício, atualização, disable e uninstall. Não instalar serviço global por suposição. |
-| Provedor ativo | Definir como reconhecer quais agentes devem ser acompanhados se Codex e Claude coexistirem. Foco visual do picker não deve ser a única informação de um monitor em segundo plano. |
-| Falha de candidata | Definir tentativa da seguinte, recuo e limite de repetição, preservando rollback e impedindo ciclos de reinício. |
-| Escolha manual | Definir interação de uma troca manual com auto habilitado, sem reaplicar uma decisão calculada antes dela. |
-| Ação manual `next` | Definir se ela passa a usar o mesmo ranking por saldo/reset ou mantém o ciclo atual. A seleção automática deve usar o ranking acordado em qualquer caso. |
-| Confirmação pendente | Como entregar ao picker uma troca bloqueada por temporários e revalidá-la quando o usuário abrir a tela. |
-| Persistência e recarga | Escolher schema/gravação atômica preservando configurações existentes e observando alterações em tempo de execução. |
-| Claude | Validar autenticação aplicada a processos existentes e diferenças Linux/macOS. Hoje o backend não confirma recarga dos chats. |
+| Alcance dos controles | Uma configuração do plugin; nesta entrega aplica-se exclusivamente ao Codex. |
+| Limiar inicial | 10%, aceitando casas decimais na faixa de 3 a 95. Sem ativação automática na instalação. |
+| Empate de resets | Maior saldo restante; persistindo o empate, UUID estável. |
+| Reset ausente/inválido | Excluir da decisão; não inventar datas ou inferir saldo restaurado. |
+| Ciclo de vida Herdr | Hook `auto-start` de curta duração invoca uma ação registrada `auto-monitor`, com contexto vazio. Não há daemon destacado nem serviço do sistema. O monitor acompanha o servidor pai, socket e registro do plugin; termina em disable, saída do servidor ou configuração off e é substituído quando o checkout/escopo muda. |
+| Provedor ativo | Acompanhar o login cadastrado no armazenamento Codex configurado, independentemente do foco de painel; não depender de qual linha o picker selecionou. |
+| Escopo de armazenamento | Capturar o mesmo `CODEX_HOME`, override de SQLite e executável usados na configuração. Aplicar esse ambiente somente no processo do monitor. Não criar um home por conta. |
+| Falha de candidata | Conservar rollback, registrar erro e aguardar o TTL antes de tentar novamente; evitar uma cascata de reinícios. Limitar a três inspeções na mesma tentativa quando os temporários mudam continuamente. |
+| Escolha manual | Revalidar login, UUID, revisão da configuração e disponibilidade antes de gravar credenciais; nunca aplicar um plano calculado para outra conta. Uma nova conta atual também limpa o recuo da anterior. |
+| Ação manual `next` | Preservar o ciclo manual existente. A nova ordenação é usada pela automação. |
+| Confirmação pendente | Gravar o alvo no estado privado; ao abrir o picker, selecionar essa conta para o usuário confirmar Enter e Force pelo fluxo existente. |
+| Persistência | Configuração separada `auto-change.json`, schema 1, revisão UUID e gravação atômica. Preservar campos desconhecidos e não sobrescrever `config.toml`. Estado e lock ficam na pasta privada de estado. |
+| Avisos | Persistir a última ocorrência notificada separadamente do progresso da tentativa; uma nova tentativa do mesmo erro não gera outro aviso sem resolução/mudança da condição. |
+| Claude | Adiado por escolha explícita do usuário. T25 não é critério de conclusão da primeira entrega Codex; continua obrigatório antes de oferecer automação Claude. |
 
-Não tratar esses pontos como decisões já aprovadas. Investigar os detalhes
-técnicos primeiro e alinhar escolhas que alterem a experiência acordada.
+O seletor/configuração são cobertos em `tests/test_auto_change.py`; a aplicação
+usa o daemon simulado já existente. `tests/test_auto_change_host.py` usa servidores
+Herdr descartáveis e proíbe chamadas aos provedores. Testes do picker e ncurses
+validam o modal e a confirmação por mouse.
+
+As definições de ciclo de vida foram conferidas na documentação oficial de
+[startup e execução](https://herdr.dev/tui/docs/plugins/#startup-hooks) e no código
+de comandos de plugins do Herdr. O manifesto Herdr v0.8.0 já suporta `startup`.
+O uso de uma ação registrada mantém o hook inicial curto e o trabalho associado
+ao servidor, sem um subprocesso destacado sobrevivendo ao comando proprietário.
 
 ## 9. Checklist para revisão da implementação
 
-- [ ] D01–D15 estão rastreáveis a testes comportamentais.
-- [ ] Cada nova regressão falhou antes da correção e passou depois.
-- [ ] Nenhum filtro fixo de 3% contradiz o limiar configurado.
-- [ ] Todas as janelas aplicáveis participam da disponibilidade; nenhuma coluna
+- [x] D01–D15 estão cobertas por seleção, aplicação, configuração e UI; Claude
+      permanece explicitamente fora desta primeira entrega.
+- [x] Os ciclos RED/GREEN foram observados para seleção, configuração, aplicação,
+      UI, startup, cadência de erros, cancelamento sem daemon e avisos persistentes.
+- [x] Nenhum filtro fixo de 3% contradiz o limiar configurado.
+- [x] Todas as janelas aplicáveis participam da disponibilidade; nenhuma coluna
       resumida ou estimativa de esgotamento substitui os dados de uso.
-- [ ] Cache compartilhado, TTL e limites da API são respeitados.
-- [ ] Há um monitor por escopo e um ciclo de vida demonstrado, sem processos órfãos.
-- [ ] Troca de conta reutiliza a implementação existente, sem um motor paralelo.
-- [ ] Force automático exige configuração explícita e sua perda é comunicada.
-- [ ] Nenhum aviso é repetido em toda leitura; status e resultado são verdadeiros.
-- [ ] Não há promessa de resgatar tarefas já interrompidas por limite.
-- [ ] Não há credenciais, e-mails reais ou caminhos pessoais em testes/documentação.
-- [ ] HOME, XDG, UUIDs, títulos e histórico continuam preservados.
-- [ ] Pendências relevantes foram resolvidas e registradas; Claude não foi tratado
+- [x] Cache compartilhado, TTL e limites da API são respeitados.
+- [x] Há um monitor por escopo e um ciclo de vida demonstrado em Herdr isolado.
+- [x] Troca de conta reutiliza a implementação existente, sem um motor paralelo.
+- [x] Force automático exige configuração explícita e sua perda é comunicada.
+- [x] Nenhum aviso é repetido em toda leitura; status e resultado são verdadeiros.
+- [x] Não há promessa de resgatar tarefas já interrompidas por limite.
+- [x] Não há credenciais, e-mails reais ou caminhos pessoais em testes/documentação.
+- [x] HOME, XDG, UUIDs, títulos e histórico continuam preservados nos testes.
+- [x] Pendências relevantes foram resolvidas e registradas; Claude não foi tratado
       como validado só porque os mocks passaram.
 
 ## 10. Referências e estado do trabalho
@@ -332,3 +356,19 @@ e deve ser preservada ao continuar o trabalho.
 
 Este documento não implementa a funcionalidade nem altera contas, manifesto ou
 configuração real. Versionamento e publicação continuam sujeitos ao `AGENTS.md`.
+
+## 11. Validação da primeira entrega Codex
+
+- `python3 -B tests/check_switcher.py`: passou, incluindo as novas regressões
+  de seleção, cache, configuração, aplicação protegida e ciclo de vida do monitor.
+- `python3 -B tests/check_managed_upgrade.py`: passou, preservando os registros
+  fictícios e `auto-change.json` em upgrade, uninstall, reinstall e vínculo local.
+- O teste de terminal ncurses confirmou gravação pelo botão Enter clicável.
+- Servidores Herdr descartáveis confirmaram singleton, desativação, saída e
+  reinício do servidor, troca de checkout e mudança de home Codex.
+- A ação `auto-monitor` foi conferida por consulta ao registro local do Herdr.
+  Essa consulta não iniciou a automação nem acessou contas reais.
+- A automação começa desativada. A troca com contas reais fica para o teste
+  voluntário do usuário ao habilitar `p`; não foi executada nesta validação.
+- Publicação preparada como 0.6.0 após aprovação do usuário, seguindo o pipeline
+  de commit, push, tag e release definido em `AGENTS.md`.

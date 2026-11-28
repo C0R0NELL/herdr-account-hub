@@ -30,6 +30,7 @@ import fcntl
 import getpass
 import hashlib
 import json
+import math
 import os
 import platform
 import queue
@@ -1096,7 +1097,7 @@ def _check_relogin_account(kind, expected_live, live, target):
         raise SwitchError("Active login changed; automatic reload cancelled. Press Enter to apply the saved login.")
 
 
-def switch(kind, key, *, discard_temporary=(), expected_live=None):
+def switch(kind, key, *, discard_temporary=(), expected_live=None, auto_guard=None):
     """Apply a saved account; Codex uses one account for this machine's home."""
     backend = BACKENDS[kind]
     with _Lock():
@@ -1105,6 +1106,8 @@ def switch(kind, key, *, discard_temporary=(), expected_live=None):
             raise SwitchError(f"no {kind} profile named {key!r}")
         live = backend.read_live()
         _check_relogin_account(kind, expected_live, live, target["payload"])
+        if auto_guard is not None:
+            _check_auto_switch(kind, target["id"], auto_guard)
         outgoing = _selected_login_profile(kind, live) if live is not None else None
         runtime = backend.prepare_switch(discard_temporary=discard_temporary) if kind == "codex" else None
         if outgoing is not None and outgoing["id"] == target["id"] and runtime is None:
@@ -1118,8 +1121,12 @@ def switch(kind, key, *, discard_temporary=(), expected_live=None):
         target["payload"] = proven_payload(kind, target)
         if runtime:
             runtime.recheck()
+            if auto_guard is not None:
+                runtime.auto_revision = auto_guard["revision"]
         if expected_live is not None:
             _check_relogin_account(kind, expected_live, backend.read_live(), target["payload"])
+        if auto_guard is not None:
+            _check_auto_switch(kind, target["id"], auto_guard)
 
         if live is not None:
             if outgoing is None and not _live_account_saved(kind, live):
@@ -1169,6 +1176,7 @@ def switch(kind, key, *, discard_temporary=(), expected_live=None):
                 if runtime and runtime.restarted:
                     if previous is None:
                         raise SwitchError("previous account was signed out")
+                    runtime.auto_revision = None
                     runtime.apply(previous)
             except (SwitchError, OSError):
                 raise SwitchError("Account change failed; previous login reload could not be confirmed. Check Codex before retrying." + loss) from exc
@@ -1179,9 +1187,11 @@ def switch(kind, key, *, discard_temporary=(), expected_live=None):
     ident = backend.describe(target.get("identity") or {})
     if kind == "codex":
         message = f"Codex: switched to {target['label']} for this machine; {result}"
-        notify("Codex account switched", target["label"])
+        if auto_guard is None:
+            notify("Codex account switched", target["label"])
         return message
-    notify(f"{backend.title}: {target['label']}", ident)
+    if auto_guard is None:
+        notify(f"{backend.title}: {target['label']}", ident)
     return f"{kind}: switched to {target['label']} ({ident})"
 
 
@@ -1386,10 +1396,14 @@ class CodexMachine:
         return thread
 
     def apply(self, payload):
+        if getattr(self, "auto_revision", None) is not None:
+            _check_auto_configuration(self.auto_revision)
         if self.info is None:
             return "new chats will use this account"
         if not self.restarted:
             self.recheck()
+        if getattr(self, "auto_revision", None) is not None:
+            _check_auto_configuration(self.auto_revision)
         self.restarted = True
         self.discard_attempted = self.discard_attempted or bool(self.temporary)
         grace = _codex_shutdown_grace_seconds(self.backend.home)
@@ -1862,6 +1876,378 @@ def _codex_windows(body):
     return out
 
 
+# ---- automatic account selection -----------------------------------------
+
+AUTO_CONFIG = os.path.join(CONFIG_DIR, "auto-change.json")
+AUTO_STATE = os.path.join(STATE_DIR, "auto-change.json")
+AUTO_LOCK = os.path.join(STATE_DIR, "auto-change.lock")
+_AUTO_HOST = None
+_AUTO_STOP = threading.Event()
+
+
+def _auto_scope():
+    sqlite = os.environ.get("CODEX_SQLITE_HOME")
+    return {"codex_home": os.path.realpath(BACKENDS["codex"].home),
+            "codex_sqlite_home": os.path.realpath(os.path.expanduser(sqlite)) if sqlite else None,
+            "codex_bin": CODEX}
+
+
+def auto_change_settings():
+    """Read on every decision, so the picker can stop a running monitor."""
+    default = {"version": 1, "enabled": False, "threshold": 10,
+               "ignore_temp_chats": False, "revision": None, "problem": None}
+    data = _read_json(AUTO_CONFIG)
+    if data is None and not os.path.exists(AUTO_CONFIG):
+        return default
+    try:
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") != 1
+                or type(data.get("enabled")) is not bool
+                or type(data.get("ignore_temp_chats")) is not bool
+                or not _valid_uuid(data.get("revision"))):
+            raise ValueError()
+        _auto_threshold(data.get("threshold"))
+        scope = data.get("scope")
+        if (not isinstance(scope, dict) or not isinstance(scope.get("codex_home"), str)
+                or not os.path.isabs(scope["codex_home"])
+                or not isinstance(scope.get("codex_bin"), str) or not scope["codex_bin"]
+                or scope.get("codex_sqlite_home") is not None and (
+                    not isinstance(scope["codex_sqlite_home"], str)
+                    or not os.path.isabs(scope["codex_sqlite_home"]))):
+            raise ValueError()
+    except (ValueError, SwitchError):
+        return dict(default, problem="Invalid auto change settings; automation is off")
+    return dict(data, problem=None)
+
+
+def save_auto_change_settings(enabled, threshold, ignore_temp_chats):
+    _auto_threshold(threshold)
+    if type(enabled) is not bool or type(ignore_temp_chats) is not bool:
+        raise SwitchError("Auto change options must be yes or no")
+    _secure_dir(CONFIG_DIR)
+    with _storage_lock(AUTO_CONFIG + ".lock"):
+        data = _read_json(AUTO_CONFIG)
+        if os.path.exists(AUTO_CONFIG) and (not isinstance(data, dict) or data.get("version") != 1):
+            raise SwitchError("Cannot replace invalid or newer auto change settings")
+        data = dict(data or {}, version=1, enabled=enabled, threshold=threshold,
+                    ignore_temp_chats=ignore_temp_chats, revision=str(uuid.uuid4()), scope=_auto_scope())
+        _write_json_secret(AUTO_CONFIG, data)
+    return auto_change_settings()
+
+
+def _auto_threshold(value):
+    if (type(value) not in (int, float) or not math.isfinite(value)
+            or not 3 <= value <= 95):
+        raise SwitchError("When remaining must be a number from 3 to 95")
+    return value
+
+
+def _auto_usage(row, now):
+    """A recent cache entry can be trusted; failed/expired readings cannot."""
+    at = row.get("at")
+    if (row.get("problem") or type(at) not in (int, float)
+            or not math.isfinite(at) or not 0 <= now - at <= USAGE_TTL_S):
+        return None
+    windows = row.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return None
+    remaining, resets = [], []
+    for window in windows:
+        if not isinstance(window, dict):
+            return None
+        used = window.get("percent")
+        if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
+            return None
+        remaining.append(0 if window.get("blocked") else max(0, 100 - used))
+        reset = window.get("resets_at")
+        if type(reset) not in (int, float) or not math.isfinite(reset) or reset <= now:
+            return None
+        resets.append(reset)
+    return min(remaining), min(resets)
+
+
+def auto_change_choice(kind, current_id, rows, threshold, *, now=None):
+    """Choose one same-provider registration using quota windows, without I/O."""
+    _auto_threshold(threshold)
+    if kind not in BACKENDS:
+        raise SwitchError("Unknown auto change provider")
+    now = time.time() if now is None else now
+    decision = {"state": "waiting_for_usage", "target": None}
+    current = next((row for row in rows if row.get("kind") == kind
+                    and row.get("id") == current_id), None)
+    usage = _auto_usage(current, now) if current else None
+    if usage is None:
+        return decision
+    if usage[0] > threshold:
+        return {"state": "healthy", "target": None}
+    eligible = []
+    for row in rows:
+        if row.get("kind") != kind or row.get("id") == current_id:
+            continue
+        usage = _auto_usage(row, now)
+        if usage is not None and usage[0] > threshold:
+            eligible.append((usage[1], -usage[0], row["id"]))
+    return {"state": "ready", "target": min(eligible)[2]} if eligible else {
+        "state": "no_eligible_accounts", "target": None}
+
+
+def _check_auto_configuration(revision):
+    settings = auto_change_settings()
+    if not settings["enabled"] or settings["revision"] != revision:
+        raise SwitchError("Auto change settings changed; pending switch cancelled")
+    if settings.get("scope") != _auto_scope():
+        raise SwitchError("Codex storage changed; automatic selection will restart in the configured scope")
+    if _AUTO_HOST is not None and not _auto_host_alive():
+        raise SwitchError("Herdr host changed; pending auto change cancelled")
+    return settings
+
+
+def _check_auto_switch(kind, target, guard):
+    settings = _check_auto_configuration(guard["revision"])
+    live = BACKENDS[kind].read_live()
+    current = active_profile(kind, live) if live else None
+    if (not current or current["id"] != guard["source"]
+            or not _same_login(kind, {"payload": guard["live"]}, live)):
+        raise SwitchError("Current account changed; pending auto change cancelled")
+    choice = auto_change_choice(kind, current["id"], usage_rows([kind], refresh=False),
+                                settings["threshold"])
+    if choice["target"] != target:
+        raise SwitchError("Account availability changed; automatic selection will be checked again")
+
+
+def _auto_record(kind, result):
+    """Persist real progress and notify only on a meaningful transition."""
+    state = _auto_state()
+    providers = state.setdefault("providers", {})
+    previous = providers.get(kind) or {}
+    signature = [result.get("state"), result.get("source"),
+                 result.get("target"), result.get("message")]
+    announce = (result["state"] in {"switched", "no_eligible_accounts", "waiting_for_force", "error",
+                                    "waiting_for_usage", "unregistered"}
+                and previous.get("last_notice") != signature)
+    result["last_notice"] = (None if result["state"] in {"healthy", "off"}
+                             else signature if announce else previous.get("last_notice"))
+    providers[kind] = result
+    _write_json_secret(AUTO_STATE, state)
+    if announce:
+        notify("Account Hub: auto change", BACKENDS[kind].short + ": " + result["message"])
+    return result
+
+
+def auto_change_step(kind):
+    """One serialized decision, sharing the picker reader and switch engine."""
+    with _Lock(timeout=0):
+        settings = auto_change_settings()
+        revision = settings["revision"]
+        if not settings["enabled"]:
+            return _auto_record(kind, {"state": "off", "revision": revision})
+        if settings.get("scope") != _auto_scope():
+            return _auto_record(kind, {"state": "error", "revision": revision,
+                                       "message": "Codex storage does not match the saved auto change scope"})
+        if kind != "codex":
+            return _auto_record(kind, {"state": "unsupported", "revision": revision,
+                                       "message": "Claude auto change awaits verified chat reload"})
+        previous = _auto_state()["providers"].get(kind) or {}
+        live = BACKENDS[kind].read_live()
+        current = active_profile(kind, live) if live else None
+        if current is None:
+            return _auto_record(kind, {"state": "unregistered", "revision": revision,
+                                      "message": "Save the current login to enable automatic selection"})
+        source = current["id"]
+        if (previous.get("revision") == revision and previous.get("source") == source
+                and previous.get("state") == "error" and previous.get("retry_at", 0) > time.time()):
+            return previous
+        rows = usage_rows([kind])
+        result = dict(auto_change_choice(kind, source, rows, settings["threshold"]),
+                      source=source, revision=revision)
+        messages = {"healthy": "Current account is above the configured threshold",
+                    "waiting_for_usage": "Waiting for valid current account usage",
+                    "no_eligible_accounts": "No eligible accounts available"}
+        if result["state"] != "ready":
+            result["message"] = messages[result["state"]]
+            return _auto_record(kind, result)
+        if (previous.get("state") == "waiting_for_force" and not settings["ignore_temp_chats"]
+                and all(previous.get(key) == result[key] for key in ("source", "target", "revision"))):
+            return previous
+        guard = {"revision": revision, "source": source, "live": live}
+        _auto_record(kind, dict(result, state="switching", message="Switching account; Codex may wait for active work"))
+        discard = ()
+        for attempt in range(3):
+            try:
+                message = switch(kind, result["target"], discard_temporary=discard, auto_guard=guard)
+                result.update(state="switched", message=message + "; previous account at or below %g%% remaining" % settings["threshold"])
+                return _auto_record(kind, result)
+            except TemporaryChatsError as exc:
+                latest = auto_change_settings()
+                if not latest["enabled"] or latest["revision"] != revision:
+                    return _auto_record(kind, {"state": "off" if not latest["enabled"] else "waiting_for_usage",
+                                              "revision": latest["revision"],
+                                              "message": "Auto change settings changed; pending switch cancelled"})
+                if not latest["ignore_temp_chats"]:
+                    result.update(state="waiting_for_force", thread_ids=list(exc.thread_ids),
+                                  message="Temporary chats need Force; open the picker and confirm the selected account")
+                    return _auto_record(kind, result)
+                discard = exc.thread_ids
+            except SwitchError as exc:
+                result.update(state="error", message=str(exc), retry_at=time.time() + USAGE_TTL_S)
+                return _auto_record(kind, result)
+        result.update(state="error", message="Temporary chats keep changing; auto change will retry",
+                      retry_at=time.time() + USAGE_TTL_S)
+        return _auto_record(kind, result)
+
+
+def _auto_state():
+    state = _read_json(AUTO_STATE)
+    state = state if isinstance(state, dict) else {}
+    providers = state.get("providers")
+    state["providers"] = ({key: value for key, value in providers.items() if isinstance(value, dict)}
+                          if isinstance(providers, dict) else {})
+    if not isinstance(state.get("worker"), dict):
+        state["worker"] = {}
+    return state
+
+
+def _auto_monitor_present():
+    try:
+        descriptor = os.open(AUTO_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r") as handle:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return False
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _auto_registration():
+    result = herdr("plugin", "list", "--plugin", PLUGIN_ID, "--json")
+    if result.returncode:
+        return None
+    try:
+        entries = json.loads(result.stdout)["result"]["plugins"]
+        return next((entry for entry in entries if entry.get("plugin_id") == PLUGIN_ID), None)
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _auto_host_alive():
+    host = _AUTO_HOST
+    if host is None or _AUTO_STOP.is_set() or os.getppid() != host["parent"]:
+        return False
+    try:
+        info = os.stat(host["socket"])
+        if [info.st_dev, info.st_ino] != host["generation"]:
+            return False
+    except OSError:
+        return False
+    registered = _auto_registration()
+    return bool(registered and registered.get("enabled")
+                and os.path.realpath(registered.get("plugin_root", "")) == ROOT)
+
+
+def cmd_auto_start(argv):
+    """One-shot launcher; Herdr owns the long-running registered action."""
+    settings = auto_change_settings()
+    if not settings["enabled"]:
+        return 0
+    state = _auto_state()
+    worker = state.get("worker") or {}
+    if (os.environ.get("HERDR_PLUGIN_EVENT") != "startup" and _auto_monitor_present()
+            and worker.get("running") and worker.get("root") == ROOT
+            and worker.get("scope") == settings.get("scope")
+            and 0 <= time.time() - worker.get("at", 0) < 15):
+        return 0
+    result = herdr("plugin", "action", "invoke", PLUGIN_ID + ".auto-monitor")
+    return result.returncode
+
+
+def cmd_auto_monitor(argv):
+    global _AUTO_HOST, CODEX
+    settings = auto_change_settings()
+    if not settings["enabled"]:
+        return 0
+    socket_path = os.environ.get("HERDR_SOCKET_PATH")
+    if not _OWN_HOST or not socket_path or os.environ.get("HERDR_PLUGIN_ACTION_ID") not in (
+            "auto-monitor", PLUGIN_ID + ".auto-monitor"):
+        raise SwitchError("Start auto change through its registered Herdr action")
+    metadata = os.stat(socket_path)
+    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+        raise SwitchError("Cannot confirm the owning Herdr socket")
+    scope = settings.get("scope") or {}
+    home = scope.get("codex_home")
+    if not isinstance(home, str) or not os.path.isabs(home):
+        raise SwitchError("Configure auto change in the picker before starting its monitor")
+    os.environ["CODEX_HOME"] = home
+    if scope.get("codex_sqlite_home"):
+        os.environ["CODEX_SQLITE_HOME"] = scope["codex_sqlite_home"]
+    else:
+        os.environ.pop("CODEX_SQLITE_HOME", None)
+    CODEX = scope.get("codex_bin") or CODEX
+    BACKENDS["codex"] = CodexBackend()
+    _secure_dir(STATE_DIR)
+    descriptor = os.open(AUTO_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    handle = os.fdopen(descriptor, "r+")
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SwitchError("Auto change lock must be a regular file")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                owner = _auto_state().get("worker") or {}
+                if owner.get("parent") == os.getppid() or time.monotonic() >= deadline:
+                    return 0
+                time.sleep(.1)
+        _AUTO_HOST = {"parent": os.getppid(), "socket": socket_path,
+                      "generation": [metadata.st_dev, metadata.st_ino]}
+        _AUTO_STOP.clear()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *args: _AUTO_STOP.set())
+        restart = False
+        while not _AUTO_STOP.is_set():
+            settings = auto_change_settings()
+            if not settings["enabled"]:
+                break
+            if not _auto_host_alive() or settings.get("scope") != _auto_scope():
+                registered = _auto_registration()
+                restart = bool(registered and registered.get("enabled")
+                               and os.getppid() == _AUTO_HOST["parent"])
+                break
+            try:
+                with _Lock(timeout=0):
+                    state = _auto_state()
+                    state["worker"] = {"pid": os.getpid(), "running": True, "root": ROOT,
+                                       "parent": os.getppid(), "scope": _auto_scope(), "at": time.time()}
+                    _write_json_secret(AUTO_STATE, state)
+                auto_change_step("codex")
+            except LockBusy:
+                pass
+            except (SwitchError, OSError) as exc:
+                try:
+                    with _Lock(timeout=0):
+                        _auto_record("codex", {"state": "error", "revision": settings["revision"],
+                                              "message": str(exc) if isinstance(exc, SwitchError)
+                                              else "Auto change storage unavailable; check permissions"})
+                except (LockBusy, OSError):
+                    pass
+            _AUTO_STOP.wait(5)
+        with _Lock():
+            state = _auto_state()
+            if (state.get("worker") or {}).get("pid") == os.getpid():
+                state["worker"]["running"] = False
+                _write_json_secret(AUTO_STATE, state)
+    finally:
+        handle.close()
+        _AUTO_HOST = None
+    if restart:
+        return cmd_auto_start([])
+    return 0
+
+
 # ---- token renewal --------------------------------------------------------
 #
 # A parked profile's access token has usually expired, so its usage cannot be
@@ -2254,6 +2640,8 @@ def _remember_usage(key, windows):
     entry.pop("retry_after", None)
     entry.pop("problem", None)
     entry.pop("usage_retry", None)
+    entry.pop("attempted_at", None)
+    entry.pop("attempt_payload_hash", None)
     cache[key] = entry
     _secure_dir(STATE_DIR)
     _write_json_secret(USAGE_CACHE, cache)
@@ -2271,11 +2659,14 @@ def _rest_usage(key, seconds):
     _write_json_secret(USAGE_CACHE, cache)
 
 
-def _usage_problem(key, problem, retry=False):
+def _usage_problem(key, problem, retry=False, payload=None):
     """Keep a failed read visible when another UI tick reloads the cache."""
     cache = _usage_cache()
     entry = cache.get(key) or {}
     entry["problem"] = problem
+    entry["attempted_at"] = time.time()
+    if payload is not None:
+        entry["attempt_payload_hash"] = _codex_auth_hash(payload)
     pending = entry.get("usage_retry")
     delays = list(pending["remaining_delays"] if pending else USAGE_RETRY_DELAYS_S)
     if retry:
@@ -2378,6 +2769,11 @@ def _usage_rows(kinds=None, refresh=True, force=False):
             # The endpoint rate-limits, so the live account observes the cache
             # too. It used to refetch on every call, which is what earns a 429.
             stale = (time.time() - (entry.get("at") or 0)) > USAGE_TTL_S
+            attempted_at = entry.get("attempted_at")
+            regular_due = (entry.get("attempt_payload_hash") != _codex_auth_hash(payload)
+                           or type(attempted_at) not in (int, float)
+                           or not math.isfinite(attempted_at)
+                           or time.time() - attempted_at >= USAGE_TTL_S)
             follow_up = entry.get("reset_usage_refresh") or {}
             follow_up_due = bool(follow_up and time.time() >= follow_up["after"])
             retry = entry.get("usage_retry") or {}
@@ -2385,7 +2781,7 @@ def _usage_rows(kinds=None, refresh=True, force=False):
             resting = time.time() < (entry.get("retry_after") or 0)
             if resting:
                 problem = "rate limited"
-            attempted_read = (refresh and (stale or force or follow_up_due or retry_due)
+            attempted_read = (refresh and (stale and regular_due or force or follow_up_due or retry_due)
                               and not resting and (not retry or retry_due or force))
             if attempted_read:
                 problem = None
@@ -2427,7 +2823,7 @@ def _usage_rows(kinds=None, refresh=True, force=False):
                         problem = "unreachable" if isinstance(
                             exc, urllib.error.URLError) else type(exc).__name__
                     _usage_problem(key, problem,
-                                   retry=reading_usage and _temporary_usage_failure(exc))
+                                   retry=reading_usage and _temporary_usage_failure(exc), payload=payload)
                     windows = None
             if windows is not None:
                 state = "live"
@@ -3311,7 +3707,7 @@ def _picker_help(width):
     # clipping the last shortcuts or splitting an action across two lines.
     actions = ["'enter' switch", "'s' save current acc", "'a' sign in again", "'r' refresh",
                "'g' rename", "'x' delete", "'d' details",
-               "'u' add new | 't' use reset", "'esc' quit"]
+               "'u' add new | 't' use reset", "'p' auto change", "'esc' quit"]
     lines = []
     for action in actions:
         if lines and len(lines[-1]) + len(action) + 3 <= width:
@@ -3851,6 +4247,124 @@ def _temporary_chats_notice(stdscr, error):
         _restore_picker(stdscr)
 
 
+def _auto_change_modal(stdscr):
+    """Three settings with explicit background/discard consent before saving."""
+    import curses
+    settings = auto_change_settings()
+    enabled, ignore = settings["enabled"], settings["ignore_temp_chats"]
+    threshold = "%g" % settings["threshold"]
+    selected, editing, error = 0, False, ""
+    labels = ("Auto change on", "When remaining", "Ignore temp chats")
+    try:
+        while True:
+            _sync_picker_size(stdscr)
+            h, w = stdscr.getmaxyx()
+            width = min(w - 2, 78)
+            inner = max(1, width - 4)
+            notes = ["Codex only; Claude auto change is not available yet.",
+                     "Continues in the background after closing the picker."]
+            if ignore:
+                notes += ["Force closes temporary chats. Unsaved content will be lost."]
+            else:
+                notes += ["Temporary chats require manual Force."]
+            lines = [line for note in notes for line in textwrap.wrap(note, inner)]
+            rows = 11 + len(lines) + bool(error)
+            if w < 38 or h < rows:
+                stdscr.erase()
+                for y, line in enumerate(textwrap.wrap(
+                        "Enlarge pane to configure auto change; Esc cancels.", max(1, w - 1))[:h]):
+                    if w > 1:
+                        stdscr.addnstr(y, 0, line, w - 1, curses.A_BOLD)
+                stdscr.refresh()
+                if stdscr.getch() == 27:
+                    return "Auto change settings cancelled"
+                continue
+            win = _center_win(stdscr, rows, width)
+            win.erase()
+            win.box()
+            win.addnstr(0, 2, " Auto change — Codex only ", inner, curses.A_BOLD)
+            values = ("yes" if enabled else "no", threshold + "%", "yes" if ignore else "no")
+            for index, label in enumerate(labels):
+                win.addnstr(2 + index, 2, (label + ":").ljust(22) + values[index], inner,
+                            curses.A_REVERSE if selected == index else curses.A_NORMAL)
+            win.addnstr(6, 2, "↑/↓ select | ←/→ or space change | type percent", inner, curses.A_DIM)
+            for index, line in enumerate(lines, start=8):
+                win.addnstr(index, 2, line, inner, curses.A_BOLD if ignore else curses.A_DIM)
+            if error:
+                win.addnstr(8 + len(lines), 2, error, inner, curses.A_BOLD)
+            _modal_hint(win, rows - 2, inner)
+            win.refresh()
+            ch, click = _modal_input(win, rows - 2)
+            if ch == 27:
+                return "Auto change settings cancelled"
+            if click and 2 <= click[1] <= 4:
+                selected, editing = click[1] - 2, False
+                ch = ord(" ") if selected != 1 else None
+            if ch in (curses.KEY_DOWN, curses.KEY_UP):
+                selected = (selected + (1 if ch == curses.KEY_DOWN else -1)) % 3
+                editing = False
+            elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, ord(" ")):
+                if selected == 0:
+                    enabled = not enabled
+                elif selected == 2:
+                    ignore = not ignore
+                elif ch != ord(" "):
+                    try:
+                        threshold = "%g" % max(3, min(95, float(threshold) + (
+                            1 if ch == curses.KEY_RIGHT else -1)))
+                    except ValueError:
+                        threshold = "10"
+                    editing = False
+            elif selected == 1 and ch in (curses.KEY_BACKSPACE, 127, 8):
+                threshold, editing = threshold[:-1], True
+            elif selected == 1 and ch is not None and 0 <= ch < 128 and chr(ch) in "0123456789.":
+                threshold = (threshold if editing else "") + chr(ch)
+                editing = True
+            elif ch in (curses.KEY_ENTER, 10, 13):
+                try:
+                    value = _auto_threshold(float(threshold))
+                except (ValueError, SwitchError):
+                    error = "Enter a remaining percentage from 3 to 95"
+                    continue
+                save_auto_change_settings(enabled, value, ignore)
+                if enabled:
+                    if cmd_auto_start([]):
+                        return "Settings saved; auto change monitor could not start. Reopen the picker to retry."
+                    if not settings["enabled"] or ignore != settings["ignore_temp_chats"]:
+                        notify("Account Hub: auto change enabled", "Codex accounts will change in the background. " + (
+                            "Force may close temporary chats; unsaved content will be lost."
+                            if ignore else "Temporary chats need manual Force."))
+                    return "Auto change enabled for Codex; continues after closing the picker"
+                return "Auto change disabled"
+    finally:
+        _restore_picker(stdscr)
+
+
+def _auto_header():
+    settings = auto_change_settings()
+    if not settings["enabled"]:
+        return "Auto change: OFF" + (" | settings error" if settings["problem"] else "")
+    state = _auto_state()
+    progress = (state.get("providers") or {}).get("codex") or {}
+    descriptions = {"waiting_for_force": "Force needed", "no_eligible_accounts": "no eligible accounts",
+                    "waiting_for_usage": "waiting for usage", "unregistered": "save current login",
+                    "error": "attention needed", "switching": "switching accounts"}
+    note = descriptions.get(progress.get("state"))
+    if not _auto_monitor_present():
+        note = "monitor not running"
+    return "Auto change: ON | %g%% remaining (Codex)" % settings["threshold"] + (
+        " | " + note if note else "")
+
+
+def _auto_notice():
+    if auto_change_settings()["enabled"]:
+        progress = _auto_state()["providers"].get("codex") or {}
+        if progress.get("state") in {"error", "waiting_for_force", "waiting_for_usage",
+                                     "no_eligible_accounts", "unregistered"}:
+            return "Auto change: " + progress.get("message", "Waiting for account availability")
+    return ""
+
+
 def _ui_apply_account(stdscr, kind, profile_id, *, expected_live=None):
     """Use the switch transaction and its explicit temporary-chat consent."""
     import curses
@@ -3934,6 +4448,11 @@ def cmd_ui(argv):
         stdscr.timeout(5000)
         sel = 0
         selected_key = None
+        if auto_change_settings()["enabled"]:
+            cmd_auto_start([])
+            pending = _auto_state()["providers"].get("codex") or {}
+            if pending.get("state") == "waiting_for_force":
+                selected_key = ("codex", pending.get("target"))
         scroll = 0
         message = ""
         details = False
@@ -3993,7 +4512,7 @@ def cmd_ui(argv):
             stdscr.erase()
             h, w = stdscr.getmaxyx()
             count = len(profile_keys)
-            stdscr.addnstr(0, 0, "%d account%s" % (count, "" if count == 1 else "s"),
+            stdscr.addnstr(0, 0, "%d account%s | %s" % (count, "" if count == 1 else "s", _auto_header()),
                            w - 1, curses.A_BOLD)
             help_lines = _picker_help(w - 1)[:max(0, h - 4)]
             for y, text in enumerate(help_lines, start=1):
@@ -4072,7 +4591,7 @@ def cmd_ui(argv):
             notice = "~ last known usage | d details" if any(
                 usage_notice(r) for r in usage.values()) else ""
             waiting_notice = "Waiting for another account operation; refresh will retry."
-            _picker_footer(stdscr, waiting_notice if waiting_for_usage else message or notice,
+            _picker_footer(stdscr, waiting_notice if waiting_for_usage else message or _auto_notice() or notice,
                            curses.A_BOLD if message else curses.A_DIM)
 
             if pending_action:
@@ -4218,6 +4737,11 @@ def cmd_ui(argv):
                     message = str(exc)
                 except OSError:
                     message = "Cannot save reset state; result not confirmed. Press 't' to retry."
+            elif ch == ord("p"):
+                try:
+                    message = _auto_change_modal(stdscr)
+                except (SwitchError, OSError) as exc:
+                    message = str(exc) if isinstance(exc, SwitchError) else "Auto change settings could not be saved"
             elif ch == ord("r"):
                 stdscr.clearok(True)
                 message = "refreshing accounts…"
@@ -4274,6 +4798,8 @@ NOTIFY_FAILURE = {"next": "switch", "switch": "switch", "save": "save", "reauth"
                   "codex-login": "sign in"}
 
 DISPATCH = {
+    "auto-start": cmd_auto_start,
+    "auto-monitor": cmd_auto_monitor,
     "storage-migrate": cmd_storage_migrate,
     "ui": cmd_ui,
     "open": cmd_open,

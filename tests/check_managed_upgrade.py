@@ -79,16 +79,25 @@ try:
     for relative, value in files.items():
         assert json.loads((state / relative).read_text()) == value, relative
     assert (config / 'config.toml').read_text() == 'notify = false\nusage_ttl_s = 987\n'
+    auto_settings = config / 'auto-change.json'
+    auto_data = json.dumps({'version': 1, 'enabled': False, 'threshold': 12.5,
+                            'ignore_temp_chats': False, 'revision': str(uuid.uuid4()),
+                            'scope': {'codex_home': str(fixture.base / 'codex'),
+                                      'codex_sqlite_home': None, 'codex_bin': 'codex'}})
+    auto_settings.write_text(auto_data)
     # A second upstream commit causes another managed checkout replacement.
     (fixture.root / 'switcher.py').write_text((fixture.root / 'switcher.py').read_text() + '\n# fixture next release\n')
     commit('Fictitious next release')
     install()
+    assert auto_settings.read_text() == auto_data, 'auto change settings changed during upgrade'
     for relative, value in files.items():
         assert json.loads((state / relative).read_text()) == value, relative
     # Uninstall also leaves the plugin-owned durable directories intact.
     run([herdr, '--session', session, 'plugin', 'uninstall', OFFICIAL])
     assert (state / ('profiles/codex/' + profile_id + '.json')).exists()
+    assert auto_settings.read_text() == auto_data, 'auto change settings removed during uninstall'
     install()
+    assert auto_settings.read_text() == auto_data, 'auto change settings changed during reinstall'
     assert (state / ('profiles/codex/' + profile_id + '.json')).exists()
     # The same official identity can use a local checkout without copying state.
     run([herdr, '--session', session, 'plugin', 'uninstall', OFFICIAL])
@@ -102,6 +111,7 @@ try:
     local = next(item for item in linked if item['plugin_id'] == OFFICIAL)
     assert local['source']['kind'] == 'local', local
     assert Path(local['manifest_path']) == fixture.root / 'herdr-plugin.toml'
+    assert auto_settings.read_text() == auto_data, 'local linking changed auto change settings'
     for relative, value in files.items():
         assert json.loads((state / relative).read_text()) == value, relative
     # Unlike offline install/list, unlink uses the running server's registry API.

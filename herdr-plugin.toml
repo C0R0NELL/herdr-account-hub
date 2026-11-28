@@ -1,6 +1,6 @@
 id = "c0r0nell.account-hub"
 name = "Account Hub"
-version = "0.5.3"
+version = "0.6.0"
 min_herdr_version = "0.8.0"
 description = "Codex and Claude Code account picker with usage tracking and Codex resets. Codex reloads existing chats while preserving history; Claude is beta."
 platforms = ["macos", "linux"]
@@ -9,6 +9,17 @@ platforms = ["macos", "linux"]
 # Standard-library migration only: no compilation, login, or provider requests.
 [[build]]
 command = ["python3", "switcher.py", "storage-migrate"]
+
+# One-shot startup only; the registered action owns the monitor lifetime.
+[[startup]]
+command = ["python3", "switcher.py", "auto-start"]
+
+# Invoked by the picker/startup hook, not offered as a normal picker action.
+[[actions]]
+id = "auto-monitor"
+title = "Account Hub: start auto change"
+contexts = []
+command = ["python3", "switcher.py", "auto-monitor"]
 
 # The picker manages profiles and confirms machine-wide Codex account changes.
 [[actions]]

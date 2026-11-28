@@ -27,3 +27,6 @@ credentials.json.*
 /selection.json
 /usage-cache.json
 /switch.lock
+/auto-change.json
+/auto-change.json.lock
+/auto-change.lock

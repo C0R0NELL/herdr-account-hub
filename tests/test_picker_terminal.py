@@ -99,6 +99,33 @@ curses.wrapper(run)
         self.assertTrue(all(1 <= int(y) <= 14 and 1 <= int(x) <= 80
                             for y, x in positions), positions)
 
+    def test_auto_change_modal_saves_with_native_mouse_confirmation(self):
+        result, wire = self.terminal('''
+S.cmd_auto_start = lambda argv: 0
+native = S._modal_input
+events = iter((ord(' '), curses.KEY_DOWN, ord('2'), ord('0'), 'click'))
+def read(win, row, hint='enter | esc', **kwargs):
+    event = next(events)
+    if event == 'click':
+        y, x = win.getbegyx()
+        curses.ungetmouse(0, x + 2, y + row, 0, curses.BUTTON1_CLICKED)
+    else:
+        curses.ungetch(event)
+    return native(win, row, hint, **kwargs)
+S._modal_input = read
+def run(screen):
+    curses.curs_set(0)
+    curses.mousemask(curses.BUTTON1_CLICKED)
+    result['message'] = S._auto_change_modal(screen)
+    result['settings'] = S.auto_change_settings()
+curses.wrapper(run)
+''')
+        self.assertTrue(result['settings']['enabled'])
+        self.assertEqual(result['settings']['threshold'], 20)
+        self.assertFalse(result['settings']['ignore_temp_chats'])
+        self.assertIn('Codex', result['message'])
+        self.assertIn(b'Ignore temp chats', wire)
+
     def test_native_temporary_chat_list_scrolls_and_dismisses_with_escape(self):
         result, _ = self.terminal('''
 error = S.TemporaryChatsError([
