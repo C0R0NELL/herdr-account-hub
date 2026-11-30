@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.1 - 2026-11-30
+
+### Fixed
+
+- Check the active Codex account after 15 seconds, or the configured usage TTL
+  if shorter, instead of waiting for the normal 120-second cache interval.
+  Reuse the shared reader and preserve provider cooldowns and scheduled retries.
+- Read active-account usage before reserve accounts. Reuse eligible cached
+  reserves immediately and refresh reserves only when selection needs them,
+  keeping healthy active accounts independent of slow reserve requests.
+- Keep pending manual Force visible across later monitor checks while retaining
+  the existing discard consent, account guards, rollback, and daemon shutdown rules.
+
+### Maintenance
+
+- Record quota-detection, switch-start, reload-start, and finish timestamps for
+  stages reached. Preserve the last attempt and its outcome after healthy checks,
+  and report the monitor's launch version and active-account reading interval.
+- Add fictitious-clock and simulated-daemon regressions for early detection,
+  cache reuse, shorter configured intervals, throttling, slow candidates,
+  timing diagnostics, failed reloads, and retained Force state.
+- Document the reproduced cache delay and native notification limits. The
+  shorter interval does not guarantee completion before quota exhaustion;
+  network delays and graceful daemon shutdown can still postpone a change.
+
 ## 0.6.0 - 2026-11-28
 
 ### Added

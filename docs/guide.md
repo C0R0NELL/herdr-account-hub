@@ -132,7 +132,16 @@ threshold, Account Hub selects another saved Codex account above that same
 threshold in every applicable window. It prioritizes the nearest window reset,
 then greater remaining capacity and a stable registration ID. Failed, stale,
 blocked, or undated readings do not authorize a choice. Usage reads share the
-picker's cache and its existing TTL (120 seconds by default) and API backoff.
+picker's cache and API backoff. The monitor checks the active account after
+15 seconds (or the configured usage TTL if shorter). Reserve readings keep the
+normal TTL, 120 seconds by default, and refresh when selection needs them.
+Recent reserve readings can be used immediately without waiting for unrelated
+accounts. Healthy active accounts do not trigger reserve requests.
+
+The active-account interval is a target between reads, not a guaranteed switch
+deadline: network delays, reporting cooldowns, another account operation, and
+the daemon's graceful restart can still postpone a change. The monitor does
+not subscribe to chats, answer approval requests, or change shutdown settings.
 
 A Herdr-owned action keeps checking after the picker closes. Startup restores
 enabled automation; disabling it, disabling the plugin, or stopping its owning
@@ -158,7 +167,13 @@ A later account change does not automatically resume a task already interrupted
 by quota exhaustion. Claude automation is not included; Claude remains beta.
 
 Preferences live in `auto-change.json` under the plugin config directory; progress
-and the singleton lock live in its state directory. They remain outside source
+and the singleton lock live in its state directory. Progress includes
+`checked_at`, `usage_read_at`, `detected_at`, `switch_started_at`,
+`reload_started_at`, and `finished_at` when those stages occur, as Unix timestamps.
+`last_attempts.codex` retains the most recent detected attempt after later healthy
+checks, with its outcome. `worker.version` identifies the monitor's launch
+version; an existing process does not reload Python just because files changed.
+These files remain outside source
 checkouts. The monitor retains the configured Codex home and SQLite override,
 without copying history or creating separate conversation homes per account.
 

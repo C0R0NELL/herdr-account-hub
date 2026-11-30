@@ -39,7 +39,7 @@ não troca credenciais Claude. Os cenários Claude permanecem para uma entrega f
 | D09 | `Ignore temp chats: yes` autoriza Force automático nas trocas automáticas. `no` exige Force manual. O padrão conservador apresentado é `no`. |
 | D10 | Sem alternativa elegível, manter a conta atual, avisar e continuar verificando. Não encerrar os chats por falta de alternativa. |
 | D11 | Se a conta atual esgotar, o próprio agente poderá apresentar falta de limite. Uma troca posterior não promete retomar uma tarefa que já foi interrompida. |
-| D12 | Reutilizar a rotina de leitura e o cache existentes. A validade padrão atual é 120 segundos, respeitando configuração, falhas, cooldown e `Retry-After`. |
+| D12 | Reutilizar a rotina de leitura e o cache existentes. Reservas mantêm o TTL padrão de 120 segundos; após o relato de atraso, a conta ativa usa 15 segundos ou o TTL configurado se menor. Respeitar configuração, falhas, cooldown e `Retry-After`. |
 | D13 | Não condicionar a verificação ao fim de um turno nem adicionar uma consulta por requisição do agente. A automação decide a partir das atualizações de uso disponíveis. |
 | D14 | Verificações são silenciosas. Avisar sobre ativação, trocas e situações que exigem atenção; não repetir o mesmo aviso a cada ciclo. |
 | D15 | Mostrar no picker se a automação está ativa e o limiar configurado. A tecla `p` também permite consultar e desligar. |
@@ -135,7 +135,10 @@ erro pode servir à decisão. Uma leitura vencida, com erro, sem percentuais
 suficientes ou com autenticação recusada não pode autorizar uma troca. Não
 transformar erro de leitura em saldo zero ou saldo disponível.
 
-Reaproveitar o TTL configurado, cujo padrão atual é 120 segundos. Não usar
+Reaproveitar o TTL configurado, cujo padrão atual é 120 segundos, para as reservas.
+A conta ativa usa 15 segundos, ou o TTL configurado se menor, pela mesma rotina
+e cache. Consultar a ativa primeiro e só atualizar reservas quando faltarem
+candidatas válidas em cache para uma troca necessária. Não usar
 refresh forçado em todo ciclo para contornar cache, cooldown ou `Retry-After`.
 O tempo de rede e os recuos da API podem aumentar a demora. Um timestamp de
 reset já passado exige atualizar a informação; não significa saldo restaurado
@@ -372,3 +375,41 @@ configuração real. Versionamento e publicação continuam sujeitos ao `AGENTS.
   voluntário do usuário ao habilitar `p`; não foi executada nesta validação.
 - Publicação preparada como 0.6.0 após aprovação do usuário, seguindo o pipeline
   de commit, push, tag e release definido em `AGENTS.md`.
+
+## 12. Correção de atraso de detecção — 2026-11-30
+
+O usuário relatou outra WSL: configurou 15% restantes, os chats chegaram ao limite
+e a troca concluiu aproximadamente um minuto depois. O acesso SSH à WSL exigia
+autenticação; não houve inspeção de suas contas nem comprovação de qual etapa
+causou o atraso real. Um relógio fictício reproduziu a limitação local: leitura
+inicial com 20% restantes, conta esgotada aos 30 segundos, decisões `healthy` até
+120 segundos e tentativa de troca somente aos 121 segundos.
+
+A consulta mais frequente da conta ativa foi implementada como correção segura,
+com cache compartilhado e sem inscrever o plugin nas conversas. Eventos nativos
+foram investigados, mas o Codex rust-v0.167.0 encaminha `account/rateLimits/updated`
+por `ThreadScopedOutgoingMessageSender`, limitado aos clientes inscritos no chat.
+Não há garantia de entrega a um observador independente; `account/rateLimits/read`
+também faz requisição ao backend e não é uma leitura passiva garantida de cache.
+
+Mudanças desta correção:
+
+- Conta ativa consultada a cada 15 segundos, mantendo o TTL configurado se menor.
+- Reservas reutilizam dados válidos e são consultadas quando necessário, sob o
+  TTL/cooldown existentes; o monitor não espera reservas quando a atual está saudável.
+- Detecção registrada antes de aguardar novas leituras de candidatas.
+- Horários de detecção, início da troca, início da recarga e término registrados
+  no estado privado; preservar `last_attempts.codex` após checks saudáveis posteriores.
+- Estado de Force manual permanece visível e nenhum temporário é fechado sem o
+  consentimento que já era exigido. A recarga mantém sua espera e rollback normais.
+- A versão carregada ao iniciar o monitor fica registrada em `worker.version`.
+
+Regressões adicionais em `tests/test_auto_change.py` verificam resposta ao limiar
+antes de vencer o TTL normal, cache das reservas, ausência de leituras extras em
+ticks, 429, candidata lenta, horários, falha na recarga e preservação do aviso Force.
+Não há promessa de trocar antes do esgotamento em toda carga de trabalho, nem de
+retomar automaticamente uma tarefa que já parou por falta de limite.
+
+Correção preparada para publicação como 0.6.1 após aprovação explícita do usuário.
+A suíte completa, os testes de ciclo de vida do monitor e a instalação/atualização
+isolada foram executados com dados fictícios, sem consultar contas da WSL.

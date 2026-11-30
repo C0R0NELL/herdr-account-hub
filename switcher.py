@@ -1123,6 +1123,7 @@ def switch(kind, key, *, discard_temporary=(), expected_live=None, auto_guard=No
             runtime.recheck()
             if auto_guard is not None:
                 runtime.auto_revision = auto_guard["revision"]
+                runtime.auto_progress = auto_guard.get("on_progress")
         if expected_live is not None:
             _check_relogin_account(kind, expected_live, backend.read_live(), target["payload"])
         if auto_guard is not None:
@@ -1404,6 +1405,8 @@ class CodexMachine:
             self.recheck()
         if getattr(self, "auto_revision", None) is not None:
             _check_auto_configuration(self.auto_revision)
+            if getattr(self, "auto_progress", None):
+                self.auto_progress("reload_started_at")
         self.restarted = True
         self.discard_attempted = self.discard_attempted or bool(self.temporary)
         grace = _codex_shutdown_grace_seconds(self.backend.home)
@@ -1881,6 +1884,7 @@ def _codex_windows(body):
 AUTO_CONFIG = os.path.join(CONFIG_DIR, "auto-change.json")
 AUTO_STATE = os.path.join(STATE_DIR, "auto-change.json")
 AUTO_LOCK = os.path.join(STATE_DIR, "auto-change.lock")
+AUTO_CURRENT_USAGE_TTL_S = 15.0
 _AUTO_HOST = None
 _AUTO_STOP = threading.Event()
 
@@ -2014,9 +2018,26 @@ def _check_auto_switch(kind, target, guard):
         raise SwitchError("Account availability changed; automatic selection will be checked again")
 
 
+def _auto_usage_rows(kind, source, threshold, on_detect=None):
+    """Read the active account first; reuse reserves unless selection needs them."""
+    usage_rows([kind], profile_ids={source}, max_age=min(AUTO_CURRENT_USAGE_TTL_S, USAGE_TTL_S))
+    rows = usage_rows([kind], refresh=False)
+    choice = auto_change_choice(kind, source, rows, threshold)
+    if choice["state"] in {"ready", "no_eligible_accounts"} and on_detect:
+        current = next(row for row in rows if row["kind"] == kind and row["id"] == source)
+        on_detect(current)
+    if choice["state"] == "no_eligible_accounts":
+        reserves = {profile["id"] for profile in list_profiles(kind)} - {source}
+        if reserves:
+            usage_rows([kind], profile_ids=reserves)
+            rows = usage_rows([kind], refresh=False)
+    return rows
+
+
 def _auto_record(kind, result):
     """Persist real progress and notify only on a meaningful transition."""
     state = _auto_state()
+    result["updated_at"] = time.time()
     providers = state.setdefault("providers", {})
     previous = providers.get(kind) or {}
     signature = [result.get("state"), result.get("source"),
@@ -2027,6 +2048,11 @@ def _auto_record(kind, result):
     result["last_notice"] = (None if result["state"] in {"healthy", "off"}
                              else signature if announce else previous.get("last_notice"))
     providers[kind] = result
+    if result.get("detected_at") is not None:
+        attempts = state.get("last_attempts")
+        attempts = attempts if isinstance(attempts, dict) else {}
+        attempts[kind] = {key: value for key, value in result.items() if key != "last_notice"}
+        state["last_attempts"] = attempts
     _write_json_secret(AUTO_STATE, state)
     if announce:
         notify("Account Hub: auto change", BACKENDS[kind].short + ": " + result["message"])
@@ -2056,9 +2082,19 @@ def auto_change_step(kind):
         if (previous.get("revision") == revision and previous.get("source") == source
                 and previous.get("state") == "error" and previous.get("retry_at", 0) > time.time()):
             return previous
-        rows = usage_rows([kind])
+        checked_at = time.time()
+        timing = {"checked_at": checked_at}
+        def detected(row):
+            prior_detection = (previous.get("detected_at") if previous.get("source") == source
+                               and previous.get("revision") == revision
+                               and previous.get("state") in {"no_eligible_accounts", "waiting_for_force", "error"}
+                               else None)
+            timing.update(detected_at=prior_detection or time.time(), usage_read_at=row.get("at"))
+            _auto_record(kind, dict(timing, state="checking_accounts", source=source,
+                                   revision=revision, message="Checking eligible accounts"))
+        rows = _auto_usage_rows(kind, source, settings["threshold"], on_detect=detected)
         result = dict(auto_change_choice(kind, source, rows, settings["threshold"]),
-                      source=source, revision=revision)
+                      source=source, revision=revision, **timing)
         messages = {"healthy": "Current account is above the configured threshold",
                     "waiting_for_usage": "Waiting for valid current account usage",
                     "no_eligible_accounts": "No eligible accounts available"}
@@ -2067,14 +2103,20 @@ def auto_change_step(kind):
             return _auto_record(kind, result)
         if (previous.get("state") == "waiting_for_force" and not settings["ignore_temp_chats"]
                 and all(previous.get(key) == result[key] for key in ("source", "target", "revision"))):
-            return previous
-        guard = {"revision": revision, "source": source, "live": live}
+            return _auto_record(kind, previous)
+        def progress(field):
+            result[field] = time.time()
+            _auto_record(kind, dict(result, state="switching", message="Reloading Codex; daemon may wait for active work"))
+        guard = {"revision": revision, "source": source, "live": live, "on_progress": progress}
+        result["switch_started_at"] = time.time()
         _auto_record(kind, dict(result, state="switching", message="Switching account; Codex may wait for active work"))
         discard = ()
         for attempt in range(3):
             try:
                 message = switch(kind, result["target"], discard_temporary=discard, auto_guard=guard)
-                result.update(state="switched", message=message + "; previous account at or below %g%% remaining" % settings["threshold"])
+                result.update(state="switched", message=message + "; previous account at or below %g%% remaining" % settings["threshold"],
+                              finished_at=time.time())
+                result["total_seconds"] = max(0, result["finished_at"] - result["detected_at"])
                 return _auto_record(kind, result)
             except TemporaryChatsError as exc:
                 latest = auto_change_settings()
@@ -2088,10 +2130,11 @@ def auto_change_step(kind):
                     return _auto_record(kind, result)
                 discard = exc.thread_ids
             except SwitchError as exc:
-                result.update(state="error", message=str(exc), retry_at=time.time() + USAGE_TTL_S)
+                result.update(state="error", message=str(exc), retry_at=time.time() + USAGE_TTL_S,
+                              finished_at=time.time())
                 return _auto_record(kind, result)
         result.update(state="error", message="Temporary chats keep changing; auto change will retry",
-                      retry_at=time.time() + USAGE_TTL_S)
+                      retry_at=time.time() + USAGE_TTL_S, finished_at=time.time())
         return _auto_record(kind, result)
 
 
@@ -2168,6 +2211,7 @@ def cmd_auto_monitor(argv):
     settings = auto_change_settings()
     if not settings["enabled"]:
         return 0
+    loaded_version = _plugin_version()
     socket_path = os.environ.get("HERDR_SOCKET_PATH")
     if not _OWN_HOST or not socket_path or os.environ.get("HERDR_PLUGIN_ACTION_ID") not in (
             "auto-monitor", PLUGIN_ID + ".auto-monitor"):
@@ -2221,7 +2265,9 @@ def cmd_auto_monitor(argv):
                 with _Lock(timeout=0):
                     state = _auto_state()
                     state["worker"] = {"pid": os.getpid(), "running": True, "root": ROOT,
-                                       "parent": os.getppid(), "scope": _auto_scope(), "at": time.time()}
+                                       "parent": os.getppid(), "scope": _auto_scope(), "at": time.time(),
+                                       "version": loaded_version,
+                                       "current_usage_interval_s": min(AUTO_CURRENT_USAGE_TTL_S, USAGE_TTL_S)}
                     _write_json_secret(AUTO_STATE, state)
                 auto_change_step("codex")
             except LockBusy:
@@ -2723,7 +2769,7 @@ def _usage_retry_delay(exc):
     return seconds if 0 < seconds < float("inf") else USAGE_BACKOFF_S
 
 
-def usage_rows(kinds=None, refresh=True, force=False):
+def usage_rows(kinds=None, refresh=True, force=False, *, profile_ids=None, max_age=None):
     """Serialize cache checks and requests across picker/panel processes.
 
     Taking the lock before reading the cache means a waiting reader observes
@@ -2731,10 +2777,10 @@ def usage_rows(kinds=None, refresh=True, force=False):
     The same lock protects token renewal and switching, and is re-entrant.
     """
     with _Lock():
-        return _usage_rows(kinds, refresh, force)
+        return _usage_rows(kinds, refresh, force, profile_ids=profile_ids, max_age=max_age)
 
 
-def _usage_rows(kinds=None, refresh=True, force=False):
+def _usage_rows(kinds=None, refresh=True, force=False, *, profile_ids=None, max_age=None):
     """One row per saved profile: its windows, and how current they are.
 
     A parked profile usually holds an expired token, so its numbers come from
@@ -2742,6 +2788,9 @@ def _usage_rows(kinds=None, refresh=True, force=False):
     row carries `age`, and `state` is live, cached or unknown.
     """
     rows = []
+    ttl = USAGE_TTL_S if max_age is None else max_age
+    if type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0:
+        raise SwitchError("Usage cache interval must be positive")
     cache = _usage_cache()
     for kind in kinds or KIND_ORDER:
         backend = BACKENDS[kind]
@@ -2753,6 +2802,8 @@ def _usage_rows(kinds=None, refresh=True, force=False):
         current = active_profile(kind, live) if live else None
         live_identity = _fingerprint(backend.identity(live)) if live else None
         for profile in list_profiles(kind):
+            if profile_ids is not None and profile["id"] not in profile_ids:
+                continue
             key = "%s:%s" % (kind, profile["id"])
             is_live = current is not None and profile["id"] == current["id"]
             # Fresh CLI sign-in can change the grant without changing the
@@ -2768,7 +2819,7 @@ def _usage_rows(kinds=None, refresh=True, force=False):
             problem = entry.get("problem")
             # The endpoint rate-limits, so the live account observes the cache
             # too. It used to refetch on every call, which is what earns a 429.
-            stale = (time.time() - (entry.get("at") or 0)) > USAGE_TTL_S
+            stale = (time.time() - (entry.get("at") or 0)) >= ttl
             attempted_at = entry.get("attempted_at")
             regular_due = (entry.get("attempt_payload_hash") != _codex_auth_hash(payload)
                            or type(attempted_at) not in (int, float)
@@ -4348,7 +4399,8 @@ def _auto_header():
     progress = (state.get("providers") or {}).get("codex") or {}
     descriptions = {"waiting_for_force": "Force needed", "no_eligible_accounts": "no eligible accounts",
                     "waiting_for_usage": "waiting for usage", "unregistered": "save current login",
-                    "error": "attention needed", "switching": "switching accounts"}
+                    "error": "attention needed", "switching": "switching accounts",
+                    "checking_accounts": "checking eligible accounts"}
     note = descriptions.get(progress.get("state"))
     if not _auto_monitor_present():
         note = "monitor not running"

@@ -225,6 +225,7 @@ class AutoChange(unittest.TestCase):
                 return native(url, headers)
             S._http_json = read
             S.save_auto_change_settings(True, 10, False)
+            S.usage_rows(['codex'])
             self.assertEqual(S.auto_change_step('codex')['state'], 'healthy')
             attempts = len(failed_reads)
             self.assertGreater(attempts, 0)
@@ -235,10 +236,116 @@ class AutoChange(unittest.TestCase):
             renewed['payload']['auth']['tokens']['access_token'] = 'Bravo-new'
             S.write_profile(renewed)
             fixture.percent['Bravo-new'] = 30
-            S.auto_change_step('codex')
+            S.usage_rows(['codex'])
             self.assertTrue(any(token == 'Bravo-new' for token, account in fixture.reads))
         finally:
             fixture.tearDown()
+
+
+class AutoChangeCadence(unittest.TestCase):
+    def setUp(self):
+        from tests.test_usage_picker import UsagePicker
+        self.fixture = UsagePicker()
+        self.fixture.setUp()
+        self.S = self.fixture.S
+        self.clock = [1800000000.0]
+        self.time = patch.object(self.S.time, 'time', side_effect=lambda: self.clock[0])
+        self.time.start()
+        self.S.BACKENDS['codex'].read_live = lambda: self.fixture.profiles[0]['payload']
+        self.fixture.percent['Alpha'] = 80
+        self.S.save_auto_change_settings(True, 15, False)
+        self.switch = patch.object(self.S, 'switch', return_value='simulated switch')
+        self.applied = self.switch.start()
+
+    def tearDown(self):
+        self.switch.stop()
+        self.time.stop()
+        self.fixture.tearDown()
+
+    def test_current_account_detects_threshold_before_the_normal_cache_expires(self):
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'healthy')
+        self.S.usage_rows(['codex'])  # Warm the existing, shared reserve cache.
+        before = len(self.fixture.reads)
+        self.clock[0] += 16
+        self.fixture.percent['Alpha'] = 85
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'switched')
+        self.assertEqual([name for name, _ in self.fixture.reads[before:]], ['Alpha'])
+        self.applied.assert_called_once()
+
+    def test_healthy_current_does_not_wait_for_unneeded_reserve_requests(self):
+        native = self.S._http_json
+        def read(url, headers):
+            if headers['Authorization'] != 'Bearer Alpha':
+                self.fail('A healthy active account waited for a reserve request')
+            return native(url, headers)
+        self.S._http_json = read
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'healthy')
+        self.assertEqual(len(self.fixture.reads), 1)
+        self.applied.assert_not_called()
+
+    def test_monitor_ticks_reuse_recent_current_reading(self):
+        self.S.auto_change_step('codex')
+        before = len(self.fixture.reads)
+        for seconds in (5, 5, 4):
+            self.clock[0] += seconds
+            self.S.auto_change_step('codex')
+        self.assertEqual(len(self.fixture.reads), before)
+        self.applied.assert_not_called()
+
+    def test_shorter_user_cache_interval_is_preserved(self):
+        self.S.USAGE_TTL_S = 5
+        self.S.auto_change_step('codex')
+        self.clock[0] += 6
+        self.fixture.percent['Alpha'] = 86
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'switched')
+        self.applied.assert_called_once()
+
+    def test_current_read_respects_retry_after_without_switching_on_stale_usage(self):
+        self.S.auto_change_step('codex')
+        native = self.S._http_json
+        failures = []
+        def read(url, headers):
+            if headers['Authorization'] == 'Bearer Alpha':
+                failures.append(url)
+                raise urllib.error.HTTPError(url, 429, 'limited', {'Retry-After': '60'}, None)
+            return native(url, headers)
+        self.S._http_json = read
+        self.clock[0] += 16
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'waiting_for_usage')
+        self.clock[0] += 15
+        self.S.auto_change_step('codex')
+        self.assertEqual(len(failures), 1)
+        self.assertEqual([name for name, _ in self.fixture.reads], ['Alpha'])
+        self.applied.assert_not_called()
+
+    def test_candidates_are_refreshed_when_needed_without_treating_stale_capacity_as_available(self):
+        self.S.auto_change_step('codex')
+        self.clock[0] += 16
+        self.fixture.percent['Alpha'] = 100
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'switched')
+        self.assertGreater(len(self.fixture.reads), 2)
+        self.applied.assert_called_once()
+
+    def test_detection_is_recorded_before_slow_candidate_collection(self):
+        self.S.auto_change_step('codex')
+        self.clock[0] += 16
+        detected_at = self.clock[0]
+        self.fixture.percent['Alpha'] = 90
+        native = self.S._http_json
+        delayed = []
+        def read(url, headers):
+            if headers['Authorization'] != 'Bearer Alpha' and not delayed:
+                progress = self.S._auto_state()['providers']['codex']
+                self.assertEqual(progress['state'], 'checking_accounts')
+                self.assertEqual(progress['detected_at'], detected_at)
+                self.clock[0] += 30
+                delayed.append(True)
+            return native(url, headers)
+        self.S._http_json = read
+        result = self.S.auto_change_step('codex')
+        self.assertEqual(result['state'], 'switched')
+        self.assertEqual(result['detected_at'], detected_at)
+        self.assertGreaterEqual(result['switch_started_at'] - result['detected_at'], 30)
 
 
 class AutoExecution(unittest.TestCase):
@@ -274,6 +381,37 @@ class AutoExecution(unittest.TestCase):
         self.assertEqual(self.fixture.threads, before)
         self.assertEqual(len(self.notices), 1)
 
+    def test_switch_records_detection_restart_and_completion_and_keeps_them_after_healthy_tick(self):
+        native = self.S._run
+        def run(argv, **kwargs):
+            if argv[-1] == 'restart':
+                progress = self.S._auto_state()['providers']['codex']
+                self.assertEqual(progress['state'], 'switching')
+                self.assertIn('reload_started_at', progress)
+            return native(argv, **kwargs)
+        self.S._run = run
+        result = self.S.auto_change_step('codex')
+        self.assertEqual(result['state'], 'switched')
+        sequence = [result[field] for field in (
+            'detected_at', 'switch_started_at', 'reload_started_at', 'finished_at')]
+        self.assertEqual(sequence, sorted(sequence))
+        self.assertGreaterEqual(result['total_seconds'], 0)
+        self.assertEqual(self.S.auto_change_step('codex')['state'], 'healthy')
+        last = self.S._auto_state()['last_attempts']['codex']
+        self.assertEqual(last['state'], 'switched')
+        self.assertEqual(last['reload_started_at'], result['reload_started_at'])
+
+    def test_failed_reload_keeps_timing_without_claiming_completion(self):
+        self.fixture.fail_restart = True
+        result = self.S.auto_change_step('codex')
+        self.assertEqual(result['state'], 'error')
+        self.assertIn('detected_at', result)
+        self.assertIn('switch_started_at', result)
+        self.assertIn('reload_started_at', result)
+        self.assertIn('finished_at', result)
+        self.assertNotIn('completed_at', result)
+        self.assertEqual(self.S._auto_state()['last_attempts']['codex']['state'], 'error')
+
     def test_absent_capacity_notifies_once_and_does_not_restart(self):
         for row in self.rows:
             row["windows"][0]["percent"] = 100
@@ -288,6 +426,7 @@ class AutoExecution(unittest.TestCase):
         for _ in range(2):
             result = self.S.auto_change_step("codex")
             self.assertEqual(result["state"], "waiting_for_force")
+            self.assertEqual(self.S._auto_state()['providers']['codex']['state'], 'waiting_for_force')
         self.assertEqual(result["target"], self.fixture.profiles[1]["id"])
         self.assertIn(temp_id, self.fixture.threads)
         self.assertEqual(self.fixture.restarts, 0)

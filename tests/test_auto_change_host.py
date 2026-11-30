@@ -119,6 +119,8 @@ raise SystemExit(S.main())
 
     def test_startup_launches_one_registered_monitor_and_disable_stops_it(self):
         self.wait_for(self.monitor_started, 'Startup did not launch the registered monitor')
+        self.assertEqual(self.state()['worker']['version'], '0.1.0')
+        self.assertEqual(self.state()['worker']['current_usage_interval_s'], 15)
         original = self.worker
         self.cli('plugin', 'action', 'invoke', 'fixture.account-hub-auto.auto-monitor')
         time.sleep(.3)
